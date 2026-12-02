@@ -1,3 +1,11 @@
+cloudstack (4.23.0.0-mdc3.4.0) unstable; urgency=low
+
+  * MDC release cs-4.23.0.0+mdc-3.4.0 on Apache CloudStack 4.23.0.0. Adds to 3.3.1:
+    - server: collect VM stats only from hosts connected to this management server
+      (apache/cloudstack#14398)
+
+ -- calvix <7136358+calvix@users.noreply.github.com>  Wed, 02 Dec 2026 07:45:19 +0100
+
 cloudstack (4.23.0.0-mdc3.3.1) unstable; urgency=low
 
   * MDC release cs-4.23.0.0+mdc-3.3.1 on Apache CloudStack 4.23.0.0. Adds to 3.3.0:
