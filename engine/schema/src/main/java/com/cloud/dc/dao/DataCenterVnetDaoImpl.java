@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import javax.inject.Inject;
 import javax.naming.ConfigurationException;
@@ -31,7 +32,6 @@ import org.springframework.stereotype.Component;
 import com.cloud.dc.DataCenterVnetVO;
 import com.cloud.network.dao.AccountGuestVlanMapDao;
 import com.cloud.network.dao.AccountGuestVlanMapVO;
-import com.cloud.utils.NumbersUtil;
 import com.cloud.utils.UriUtils;
 import com.cloud.utils.db.DB;
 import com.cloud.utils.db.GenericDaoBase;
@@ -52,9 +52,12 @@ import com.cloud.utils.exception.CloudRuntimeException;
 @DB
 public class DataCenterVnetDaoImpl extends GenericDaoBase<DataCenterVnetVO, Long> implements DataCenterVnetDao {
 
+    private static final int VNET_LOOKUP_BATCH_SIZE = 1000;
+
     private final SearchBuilder<DataCenterVnetVO> FreeVnetSearch;
     private final SearchBuilder<DataCenterVnetVO> FreeDedicatedVnetSearch;
     private final SearchBuilder<DataCenterVnetVO> VnetDcSearch;
+    private final SearchBuilder<DataCenterVnetVO> VnetsInDcSearch;
     private final SearchBuilder<DataCenterVnetVO> VnetDcSearchAllocated;
     private final SearchBuilder<DataCenterVnetVO> DcSearchAllocated;
     private final SearchBuilder<DataCenterVnetVO> DcSearchAllocatedInRange;
@@ -115,19 +118,18 @@ public class DataCenterVnetDaoImpl extends GenericDaoBase<DataCenterVnetVO, Long
         if (searchVnets == null || searchVnets.isEmpty()) {
             return overlappingVnets;
         }
-        SearchCriteria<DataCenterVnetVO> sc = VnetDcSearch.create();
-        sc.setParameters("dc", dcId);
-        if (physicalNetworkId != null) {
-            sc.setParameters("physicalNetworkId", physicalNetworkId);
-        }
-        for (final DataCenterVnetVO dcVNet : listBy(sc)) {
-            if (dcVNet == null || dcVNet.getVnet() == null) {
-                continue;
+        // Ask for the requested vnets only, through the (vnet, physical_network_id, data_center_id) index,
+        // instead of loading every vnet of the zone and filtering here: a VXLAN range holds millions of rows.
+        final List<String> values = searchVnets.stream().distinct().map(String::valueOf).collect(Collectors.toList());
+        for (int from = 0; from < values.size(); from += VNET_LOOKUP_BATCH_SIZE) {
+            final List<String> batch = values.subList(from, Math.min(from + VNET_LOOKUP_BATCH_SIZE, values.size()));
+            final SearchCriteria<DataCenterVnetVO> sc = VnetsInDcSearch.create();
+            sc.setParameters("vnets", batch.toArray());
+            sc.setParameters("dc", dcId);
+            if (physicalNetworkId != null) {
+                sc.setParameters("physicalNetworkId", physicalNetworkId);
             }
-            final Integer vnetValue = NumbersUtil.parseInt(dcVNet.getVnet(), -1);
-            if (vnetValue != -1 && searchVnets.contains(vnetValue)) {
-                overlappingVnets.add(dcVNet);
-            }
+            overlappingVnets.addAll(listBy(sc));
         }
         return overlappingVnets;
     }
@@ -329,6 +331,12 @@ public class DataCenterVnetDaoImpl extends GenericDaoBase<DataCenterVnetVO, Long
         VnetDcSearch.and("dc", VnetDcSearch.entity().getDataCenterId(), SearchCriteria.Op.EQ);
         VnetDcSearch.and("physicalNetworkId", VnetDcSearch.entity().getPhysicalNetworkId(), SearchCriteria.Op.EQ);
         VnetDcSearch.done();
+
+        VnetsInDcSearch = createSearchBuilder();
+        VnetsInDcSearch.and("vnets", VnetsInDcSearch.entity().getVnet(), SearchCriteria.Op.IN);
+        VnetsInDcSearch.and("dc", VnetsInDcSearch.entity().getDataCenterId(), SearchCriteria.Op.EQ);
+        VnetsInDcSearch.and("physicalNetworkId", VnetsInDcSearch.entity().getPhysicalNetworkId(), SearchCriteria.Op.EQ);
+        VnetsInDcSearch.done();
 
         countZoneVlans = createSearchBuilder(Integer.class);
         countZoneVlans.select(null, Func.COUNT, countZoneVlans.entity().getId());
