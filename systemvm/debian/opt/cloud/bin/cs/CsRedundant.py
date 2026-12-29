@@ -89,7 +89,7 @@ class CsRedundant(object):
             self._redundant_off()
             return
 
-        interfaces = [interface for interface in self.address.get_interfaces() if interface.is_guest()]
+        interfaces = [interface for interface in self.address.get_interfaces() if interface.is_guest() and interface.is_added()]
         isDeviceReady = False
         dev = ''
         for interface in interfaces:
@@ -145,8 +145,9 @@ class CsRedundant(object):
         keepalived_conf.greplace("[RROUTER_BIN_PATH]", self.CS_ROUTER_DIR)
         keepalived_conf.section("authentication {", "}", [
                                 "        auth_type AH \n", "        auth_pass %s\n" % self.cl.get_router_password()[:8]])
-        keepalived_conf.section(
-            "virtual_ipaddress {", "}", self._collect_ips())
+        advertised_ips, other_ips = self._collect_ips(guest.get_device())
+        keepalived_conf.section("virtual_ipaddress {", "}", advertised_ips)
+        keepalived_conf.section("virtual_ipaddress_excluded {", "}", other_ips)
 
         # conntrackd configuration
         conntrackd_template_conf = "%s/%s" % (self.CS_TEMPLATES_DIR, "conntrackd.conf.templ")
@@ -408,7 +409,7 @@ class CsRedundant(object):
         # FIXME - Do we need to also add any internal network gateways?
         return lines
 
-    def _collect_ips(self):
+    def _collect_ips(self, advertised_device):
         """
         Construct a list containing all the ips that need to be looked afer by vrrp
         This is based upon the address_needs_vrrp method in CsAddress which looks at
@@ -417,16 +418,28 @@ class CsRedundant(object):
         In a DomR there will only ever be one address in a VPC there can be many
         The new code also gives the possibility to cloudstack to have a hybrid device
         that could function as a router and VPC router at the same time
+
+        Returns two lists: the one address keepalived advertises (the gateway on
+        advertised_device) and all the others. A router rejects advertisements
+        whose addresses differ from its own configuration and takes over, and the
+        two routers never get a new or removed VPC tier at the same moment. So
+        the tiers must not change what is advertised. The others are not tracked
+        either: the address of a removed tier is deleted before keepalived is
+        reloaded, and losing a tracked address makes the primary step down.
         """
-        lines = []
+        advertised = []
+        others = []
         for interface in self.address.get_interfaces():
             if interface.needs_vrrp():
                 cmdline = self.config.get_cmdline_instance()
                 if not interface.is_added():
                     continue
-                str = "        %s brd %s dev %s\n" % (interface.get_gateway_cidr(), interface.get_broadcast(), interface.get_device())
-                lines.append(str)
-        return lines
+                str = "        %s brd %s dev %s" % (interface.get_gateway_cidr(), interface.get_broadcast(), interface.get_device())
+                if interface.get_device() == advertised_device and not advertised:
+                    advertised.append(str + "\n")
+                else:
+                    others.append(str + " no_track\n")
+        return advertised, others
 
     def _add_ipv6_to_interface(self, interface, ipv6):
         """

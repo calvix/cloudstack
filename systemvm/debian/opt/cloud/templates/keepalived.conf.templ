@@ -44,6 +44,9 @@ vrrp_instance inside_network {
         [ROUTER_IP] brd [BOARDCAST] dev eth2
     }
 
+    virtual_ipaddress_excluded {
+    }
+
     track_script {
         heartbeat
     }
