@@ -88,15 +88,22 @@ if [ -f /etc/cloudstack/vmdata.json ]; then
     /opt/cloud/bin/configure.py vm_metadata.json
 fi
 
-# Flush kernel conntrack table
-log_it "VR config: Flushing conntrack table"
-conntrackd -d 2> /dev/null
-if [ $? -eq 0 ]; then
-    conntrackd -F
-    conntrackd -k
-else
-    conntrackd -F
+# Flush kernel conntrack table, only while the router boots: connections tracked
+# before its rules were in place would keep bypassing them. This script also runs
+# when a network is added to a running VPC router, where a flush would break the
+# established connections of all the other networks.
+BOOT_PERIOD=600
+read -r uptime _ < "${UPTIME_FILE:-/proc/uptime}"
+if [ "${uptime%%.*}" -lt "$BOOT_PERIOD" ]; then
+    log_it "VR config: Flushing conntrack table"
+    conntrackd -d 2> /dev/null
+    if [ $? -eq 0 ]; then
+        conntrackd -F
+        conntrackd -k
+    else
+        conntrackd -F
+    fi
+    log_it "VR config: Flushing conntrack table completed"
 fi
-log_it "VR config: Flushing conntrack table completed"
 
 exit 0
