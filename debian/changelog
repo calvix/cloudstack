@@ -1,3 +1,10 @@
+cloudstack (4.23.0.0-mdc3.5.0) unstable; urgency=low
+
+  * MDC release cs-4.23.0.0+mdc-3.5.0 on Apache CloudStack 4.23.0.0. Adds to 3.4.0:
+    - systemvm: keep traffic flowing when a VPC tier is added or removed
+
+ -- calvix <7136358+calvix@users.noreply.github.com>  Tue, 29 Dec 2026 17:16:58 +0100
+
 cloudstack (4.23.0.0-mdc3.4.0) unstable; urgency=low
 
   * MDC release cs-4.23.0.0+mdc-3.4.0 on Apache CloudStack 4.23.0.0. Adds to 3.3.1:
