@@ -24,6 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import com.cloud.hypervisor.kvm.resource.wrapper.LibvirtCompressBackupCommandWrapper;
+import org.apache.cloudstack.backup.Backup;
 import org.apache.cloudstack.storage.formatinspector.Qcow2Inspector;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang.NotImplementedException;
@@ -66,6 +68,7 @@ public class QemuImg {
     private String cloudQemuImgPath = "cloud-qemu-img";
     private long timeout;
     private boolean skipZero = false;
+    private boolean writeZeroRanges = false;
     private boolean skipTargetVolumeCreation = false;
     private boolean noCache = false;
     private long version;
@@ -520,6 +523,11 @@ public class QemuImg {
             script.add("1M");
         } else if (skipTargetVolumeCreation) {
             script.add("-n");
+        }
+
+        if (writeZeroRanges) {
+            script.add("-S");
+            script.add("0");
         }
 
         if (destImageOpts == null) {
@@ -1025,6 +1033,14 @@ public class QemuImg {
         this.skipZero = skipZero;
     }
 
+    /**
+     * Make convert write the source's zero ranges to the destination ({@code -S 0}) instead of
+     * leaving them unallocated.
+     */
+    public void setWriteZeroRanges(boolean writeZeroRanges) {
+        this.writeZeroRanges = writeZeroRanges;
+    }
+
     public void setSkipTargetVolumeCreation(boolean skipTargetVolumeCreation) {
         this.skipTargetVolumeCreation = skipTargetVolumeCreation;
     }
@@ -1131,6 +1147,34 @@ public class QemuImg {
 
     public long getVersion() {
         return this.version;
+    }
+
+    /**
+     * Sets the compression type option if qemu-img is at least in version 5.1. Otherwise, will not set it and qemu will use zlib.
+     * */
+    public void setCompressionTypeOptionIfAvailable(Map<String, String> options, Backup.CompressionLibrary compressionLib) {
+        if (compressionLib == null) {
+            logger.debug("No compression lib informed, using the default.");
+            return;
+        }
+        if (getVersion() >= QemuImg.QEMU_5_1) {
+            options.put(LibvirtCompressBackupCommandWrapper.COMPRESSION_TYPE, compressionLib.name());
+            return;
+        }
+        logger.warn("Qemu is at a lower version than 5.1, we will not be able to use zstd to compress backups. Only zlib is supported for this version. Current version is [{}].",
+                getVersion());
+    }
+
+    public Integer validateAndGetRateLimit(Integer rateLimit) throws QemuImgException {
+        if (rateLimit == null || rateLimit < 1) {
+            return null;
+        }
+
+        if (getVersion() < QemuImg.QEMU_5_2) {
+            throw new QemuImgException("Qemu version is lower than 5.2.0, unable to set the rate limit.");
+        }
+
+        return rateLimit;
     }
 
 }
