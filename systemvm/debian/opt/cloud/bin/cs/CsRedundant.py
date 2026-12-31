@@ -36,6 +36,7 @@ from . import CsHelper
 from .CsFile import CsFile
 from .CsProcess import CsProcess
 from .CsApp import CsPasswdSvc
+from .CsDatabag import CsCmdLine
 from .CsAddress import CsDevice
 from .CsRoute import CsRoute
 from .CsStaticRoutes import CsStaticRoutes
@@ -59,6 +60,9 @@ class CsRedundant(object):
     CONNTRACKD_CONF = "/etc/conntrackd/conntrackd.conf"
     RROUTER_LOG = "/var/log/cloud.log"
     KEEPALIVED_CONF = "/etc/keepalived/keepalived.conf"
+    KEEPALIVED_TAKEOVER_MARK = "! Temporary configuration, see CsRedundant._move_advertisements"
+    KEEPALIVED_MOVED = "%s/keepalived.moved" % CS_ROUTER_DIR
+    KEEPALIVED_PAUSED = "/run/keepalived.paused"
 
     def __init__(self, config):
         self.cl = config.cmdline()
@@ -79,6 +83,7 @@ class CsRedundant(object):
         CsHelper.rmdir(self.CS_RAMDISK_DIR)
         CsHelper.rm(self.CONNTRACKD_CONF)
         CsHelper.rm(self.KEEPALIVED_CONF)
+        CsHelper.rm(self.KEEPALIVED_PAUSED)
 
     def _redundant_on(self):
         guest = self.address.get_guest_if()
@@ -121,6 +126,9 @@ class CsRedundant(object):
             CsHelper.copy_if_needed(
                 "%s/%s" % (self.CS_TEMPLATES_DIR, s), "%s/%s" % (self.CS_ROUTER_DIR, d))
 
+        if CsFile(self.KEEPALIVED_CONF).searchString(self.KEEPALIVED_TAKEOVER_MARK, "#"):
+            # Moving the advertisements was interrupted, start from the template
+            CsHelper.rm(self.KEEPALIVED_CONF)
         CsHelper.copy_if_needed(
             "%s/%s" % (self.CS_TEMPLATES_DIR, "keepalived.conf.templ"), self.KEEPALIVED_CONF)
         CsHelper.copy_if_needed(
@@ -137,8 +145,10 @@ class CsRedundant(object):
         keepalived_conf = CsFile(self.KEEPALIVED_CONF)
         keepalived_conf.search(
             " router_id ", "    router_id %s" % self.cl.get_name())
-        keepalived_conf.search(
-            " interface ", "    interface %s" % guest.get_device())
+        # A configuration of an older version has no source address: its keepalived
+        # chose one itself, and has stepped down if that address was deleted.
+        can_move = keepalived_conf.searchString("mcast_src_ip", "!")
+        previous_interface = self._set_advertising_interface(keepalived_conf, guest)
         keepalived_conf.search(
             " advert_int ", "    advert_int %s" % self.cl.get_advert_int())
 
@@ -172,12 +182,14 @@ class CsRedundant(object):
         is_equals = conntrackd_tmpl.compare(conntrackd_conf)
 
         force_keepalived_restart = False
+        is_primary = self._is_primary_now()
         proc = CsProcess(['/etc/conntrackd/conntrackd.conf'])
 
         if not proc.find() or not is_equals:
             CsHelper.copy(conntrackd_template_conf, self.CONNTRACKD_CONF)
             CsHelper.service("conntrackd", "restart")
-            force_keepalived_restart = True
+            # Restarting keepalived makes the primary give up its role
+            force_keepalived_restart = not is_primary
 
         # Restore the template file and remove the backup.
         CsHelper.copy(conntrackd_temp_bkp, conntrackd_template_conf)
@@ -196,14 +208,95 @@ class CsRedundant(object):
 
         proc = CsProcess(['/usr/sbin/keepalived'])
         if not proc.find():
+            if os.path.exists(self.KEEPALIVED_PAUSED) and not keepalived_conf.is_changed():
+                # The management server stopped keepalived on this backup router while the tiers of
+                # the routers differ (see manage_service.sh). A change of something else must not start it.
+                logging.info("keepalived is stopped until the tiers of this router change")
+                return
             force_keepalived_restart = True
         if keepalived_conf.is_changed() or force_keepalived_restart:
+            restart = force_keepalived_restart or not is_primary
+            if not restart and previous_interface != guest.get_device():
+                restart = not (can_move and self._move_advertisements(keepalived_conf))
             keepalived_conf.commit()
             os.chmod(self.KEEPALIVED_CONF, 0o644)
-            if force_keepalived_restart or not self.cl.is_primary():
+            if restart:
+                CsHelper.rm(self.KEEPALIVED_PAUSED)
                 CsHelper.service("keepalived", "restart")
             else:
                 CsHelper.service("keepalived", "reload")
+
+    def _set_advertising_interface(self, keepalived_conf, guest):
+        """
+        Advertise over the device of the given guest interface. The source
+        address is set explicitly: the address of a removed tier is deleted
+        before keepalived is reloaded, and losing an address keepalived chose
+        by itself makes the primary step down.
+
+        Returns the device used so far
+        """
+        previous = None
+        lines = []
+        for line in keepalived_conf.new_config:
+            words = line.split()
+            if words[:1] == ["mcast_src_ip"]:
+                continue
+            if words[:1] == ["interface"]:
+                previous = words[1]
+                lines.append("    interface %s\n" % guest.get_device())
+                lines.append("    mcast_src_ip %s\n" % guest.get_ip())
+                continue
+            lines.append(line)
+        keepalived_conf.new_config = lines
+        return previous
+
+    def _is_primary_now(self):
+        """
+        The role as the notify scripts saved it last. The one this run loaded
+        at its start may be out of date.
+        """
+        return CsCmdLine("cmdline").is_primary()
+
+    def _move_advertisements(self, keepalived_conf):
+        """
+        Let the primary advertise over another device and stay primary.
+
+        For keepalived an instance on another interface is a new one, so a plain
+        reload starts it as backup: all the gateways are gone until it takes over
+        and the notify scripts take the public interface down and up. Reload to a
+        temporary configuration first, which makes the new instance primary at
+        once. Becoming primary only reports that here, the router is set up as
+        primary already. The caller then reloads to the normal configuration,
+        which only changes the options of the running instance.
+
+        Returns False if the new instance did not become primary. keepalived has
+        to be restarted then, to run the notify scripts of its real state.
+        """
+        logging.info("Moving the VRRP advertisements")
+        CsHelper.rm(self.KEEPALIVED_MOVED)
+        lines = [self.KEEPALIVED_TAKEOVER_MARK + "\n"]
+        for line in keepalived_conf.new_config:
+            word = (line.split() or [""])[0]
+            if word == "nopreempt":
+                continue
+            if word == "state":
+                lines.append("    state MASTER\n")
+                lines.append("    priority 255\n")
+            elif word == "notify_master":
+                lines.append('    notify_master "/usr/bin/touch %s"\n' % self.KEEPALIVED_MOVED)
+            else:
+                lines.append(line)
+        with open(self.KEEPALIVED_CONF, "w") as conf:
+            conf.writelines(lines)
+        os.chmod(self.KEEPALIVED_CONF, 0o644)
+        CsHelper.service("keepalived", "reload")
+
+        for _ in range(0, 50):
+            sleep(0.1)
+            if os.path.exists(self.KEEPALIVED_MOVED):
+                return True
+        logging.error("keepalived did not become primary on the new device")
+        return False
 
     def release_lock(self):
         try:
@@ -284,6 +377,8 @@ class CsRedundant(object):
 
         if restart_conntrackd:
             CsHelper.service("conntrackd", "restart")
+            # The restart lost the connections of the primary router, ask for them again
+            CsHelper.execute("%s -C %s -n" % (self.CONNTRACKD_BIN, self.CONNTRACKD_CONF))
         else:
             CsHelper.service("conntrackd", "stop")
         CsHelper.service("ipsec", "stop")
@@ -423,9 +518,9 @@ class CsRedundant(object):
         advertised_device) and all the others. A router rejects advertisements
         whose addresses differ from its own configuration and takes over, and the
         two routers never get a new or removed VPC tier at the same moment. So
-        the tiers must not change what is advertised. The others are not tracked
-        either: the address of a removed tier is deleted before keepalived is
-        reloaded, and losing a tracked address makes the primary step down.
+        the tiers must not change what is advertised. No address is tracked: the
+        address of a removed tier is deleted before keepalived is reloaded, and
+        losing a tracked address makes the primary step down.
         """
         advertised = []
         others = []
@@ -434,11 +529,11 @@ class CsRedundant(object):
                 cmdline = self.config.get_cmdline_instance()
                 if not interface.is_added():
                     continue
-                str = "        %s brd %s dev %s" % (interface.get_gateway_cidr(), interface.get_broadcast(), interface.get_device())
+                str = "        %s brd %s dev %s no_track\n" % (interface.get_gateway_cidr(), interface.get_broadcast(), interface.get_device())
                 if interface.get_device() == advertised_device and not advertised:
-                    advertised.append(str + "\n")
+                    advertised.append(str)
                 else:
-                    others.append(str + " no_track\n")
+                    others.append(str)
         return advertised, others
 
     def _add_ipv6_to_interface(self, interface, ipv6):

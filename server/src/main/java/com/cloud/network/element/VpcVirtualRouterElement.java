@@ -49,6 +49,7 @@ import com.cloud.network.dao.IPAddressDao;
 import com.cloud.network.dao.NetworkDao;
 import com.cloud.network.dao.Site2SiteVpnGatewayDao;
 import com.cloud.network.router.VirtualRouter;
+import com.cloud.network.router.VirtualRouter.RedundantState;
 import com.cloud.network.router.VirtualRouter.Role;
 import com.cloud.network.router.VpcNetworkHelperImpl;
 import com.cloud.network.router.VpcVirtualNetworkApplianceManager;
@@ -286,6 +287,19 @@ public class VpcVirtualRouterElement extends VirtualRouterElement implements Vpc
         return true;
     }
 
+    private static boolean hasPrimaryRouter(final List<? extends VirtualRouter> routers) {
+        return routers.stream().anyMatch(router -> RedundantState.PRIMARY.equals(router.getRedundantState()));
+    }
+
+    /**
+     * Next to a primary router every other one is a backup, whatever its last known state is: the health check
+     * reports FAULT while keepalived is stopped, which a change of the tiers does for a few seconds.
+     */
+    private static boolean isBackupRouter(final VirtualRouter router, final boolean hasPrimaryRouter) {
+        return RedundantState.BACKUP.equals(router.getRedundantState())
+                || hasPrimaryRouter && !RedundantState.PRIMARY.equals(router.getRedundantState());
+    }
+
     protected void configureGuestNetwork(final Network network, final List<DomainRouterVO> routers)
             throws ConcurrentOperationException, InsufficientCapacityException, ResourceUnavailableException {
 
@@ -293,9 +307,10 @@ public class VpcVirtualRouterElement extends VirtualRouterElement implements Vpc
 
         List<DomainRouterVO> backupRouters = new ArrayList<>();
         List<DomainRouterVO> remainingRouters = new ArrayList<>();
+        final boolean hasPrimaryRouter = hasPrimaryRouter(routers);
         for (DomainRouterVO router : routers) {
             if (!_networkMdl.isVmPartOfNetwork(router.getId(), network.getId())) {
-                if (router.getRedundantState().equals(DomainRouterVO.RedundantState.BACKUP)) {
+                if (isBackupRouter(router, hasPrimaryRouter)) {
                     backupRouters.add(router);
                 } else {
                     remainingRouters.add(router);
@@ -375,20 +390,63 @@ public class VpcVirtualRouterElement extends VirtualRouterElement implements Vpc
             return true;
         }
 
-        boolean success = true;
-        final List<? extends VirtualRouter> routers = _routerDao.listByVpcId(vpcId);
-        for (final VirtualRouter router : routers) {
+        final List<? extends VirtualRouter> vpcRouters = _routerDao.listByVpcId(vpcId);
+        final boolean hasPrimaryRouter = hasPrimaryRouter(vpcRouters);
+        final List<VirtualRouter> backupRouters = new ArrayList<>();
+        final List<VirtualRouter> remainingRouters = new ArrayList<>();
+        for (final VirtualRouter router : vpcRouters) {
             // 1) Check if router is already a part of the network
             if (!_networkMdl.isVmPartOfNetwork(router.getId(), config.getId())) {
                 logger.debug("Router " + router + " is not a part the network " + config);
                 continue;
             }
-            // 2) Call unplugNics in the network service
-            success = success && _vpcRouterMgr.removeVpcRouterFromGuestNetwork(router, config);
-            if (!success) {
-                logger.warn("Failed to unplug nic in network " + config + " for virtual router " + router);
+            if (isBackupRouter(router, hasPrimaryRouter)) {
+                backupRouters.add(router);
             } else {
-                logger.debug("Successfully unplugged nic in network " + config + " for virtual router " + router);
+                remainingRouters.add(router);
+            }
+        }
+        if (!hasPrimaryRouter) {
+            remainingRouters.addAll(backupRouters);
+            return removeRoutersFromGuestNetwork(config, remainingRouters);
+        }
+
+        // The routers may advertise over this network and they do not lose it at the same moment, so a backup router
+        // would take over from a working primary one. Keepalived is stopped on the backup routers until they have lost
+        // the network as well: their configuration without it starts keepalived again. If it cannot be stopped,
+        // nothing is changed.
+        boolean removedFromPrimary = false;
+        try {
+            for (final VirtualRouter router : backupRouters) {
+                if (!_vpcRouterMgr.stopKeepAlivedOnRouter(router, config)) {
+                    logger.error("Failed to stop keepalived on VPC router {}, not removing guest network {}", router, config);
+                    return false;
+                }
+            }
+            removedFromPrimary = removeRoutersFromGuestNetwork(config, remainingRouters);
+        } finally {
+            if (!removedFromPrimary) {
+                for (final VirtualRouter router : backupRouters) {
+                    if (!_vpcRouterMgr.startKeepAlivedOnRouter(router, config)) {
+                        logger.error("Failed to start keepalived on VPC router {} after guest network {} was not removed", router, config);
+                    }
+                }
+            }
+        }
+        // Keepalived stays stopped on a backup router that fails here: with the network the primary router no longer
+        // has, it would become primary as well.
+        return removedFromPrimary && removeRoutersFromGuestNetwork(config, backupRouters);
+    }
+
+    private boolean removeRoutersFromGuestNetwork(final Network network, final List<VirtualRouter> routers) throws ConcurrentOperationException, ResourceUnavailableException {
+        boolean success = true;
+        for (final VirtualRouter router : routers) {
+            // 2) Call unplugNics in the network service
+            success = success && _vpcRouterMgr.removeVpcRouterFromGuestNetwork(router, network);
+            if (!success) {
+                logger.warn("Failed to unplug nic in network " + network + " for virtual router " + router);
+            } else {
+                logger.debug("Successfully unplugged nic in network " + network + " for virtual router " + router);
             }
         }
 

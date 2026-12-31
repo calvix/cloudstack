@@ -23,6 +23,8 @@ import com.cloud.network.Network;
 import com.cloud.network.NetworkModel;
 import com.cloud.network.RemoteAccessVpn;
 import com.cloud.network.VpnUser;
+import com.cloud.network.router.VirtualRouter.RedundantState;
+import com.cloud.network.router.VpcVirtualNetworkApplianceManager;
 import com.cloud.network.router.VpcVirtualNetworkApplianceManagerImpl;
 import com.cloud.network.vpc.Vpc;
 import com.cloud.network.vpc.VpcManager;
@@ -35,17 +37,21 @@ import org.apache.cloudstack.network.topology.BasicNetworkTopology;
 import org.apache.cloudstack.network.topology.NetworkTopologyContext;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.never;
@@ -213,5 +219,168 @@ public class VpcVirtualRouterElementTest {
         assertTrue(vpcVirtualRouterElement.canHandle(network, Network.Service.Firewall));
         verify(_networkMdl).isProviderSupportServiceInNetwork(200L, Network.Service.Firewall, Network.Provider.VPCVirtualRouter);
         verify(_vpcMgr, never()).isProviderSupportServiceInVpc(100L, Network.Service.Firewall, Network.Provider.VPCVirtualRouter);
+    }
+
+    private DomainRouterVO mockRouter(final long id, final RedundantState state) {
+        final DomainRouterVO router = Mockito.mock(DomainRouterVO.class);
+        when(router.getId()).thenReturn(id);
+        when(router.getRedundantState()).thenReturn(state);
+        return router;
+    }
+
+    private Network mockTierWithRouters(final DomainRouterVO... routers) {
+        final Network tier = Mockito.mock(Network.class);
+        when(tier.getId()).thenReturn(5L);
+        when(tier.getVpcId()).thenReturn(1L);
+        when(_routerDao.listByVpcId(1L)).thenReturn(Arrays.asList(routers));
+        when(_networkMdl.isVmPartOfNetwork(Mockito.anyLong(), Mockito.eq(5L))).thenReturn(true);
+        vpcVirtualRouterElement._vpcRouterMgr = Mockito.mock(VpcVirtualNetworkApplianceManager.class);
+        return tier;
+    }
+
+    @Test
+    public void testDestroyRemovesTierFromBackupRouterLastWithKeepalivedStopped() throws Exception {
+        final DomainRouterVO backup = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+        final Network tier = mockTierWithRouters(backup, primary);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(backup, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(Mockito.any(), Mockito.eq(tier))).thenReturn(true);
+
+        assertTrue(vpcVirtualRouterElement.destroy(tier, null));
+
+        final InOrder order = Mockito.inOrder(routerMgr);
+        order.verify(routerMgr).stopKeepAlivedOnRouter(backup, tier);
+        order.verify(routerMgr).removeVpcRouterFromGuestNetwork(primary, tier);
+        order.verify(routerMgr).removeVpcRouterFromGuestNetwork(backup, tier);
+        verify(routerMgr, never()).stopKeepAlivedOnRouter(primary, tier);
+        verify(routerMgr, never()).startKeepAlivedOnRouter(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testDestroyStartsKeepalivedAgainWhenTheTierCannotBeRemoved() throws Exception {
+        final DomainRouterVO backup = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+        final Network tier = mockTierWithRouters(backup, primary);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(backup, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(primary, tier)).thenReturn(false);
+
+        assertFalse(vpcVirtualRouterElement.destroy(tier, null));
+
+        verify(routerMgr).startKeepAlivedOnRouter(backup, tier);
+        verify(routerMgr, never()).removeVpcRouterFromGuestNetwork(backup, tier);
+    }
+
+    @Test
+    public void testDestroyStartsKeepalivedAgainWhenRemovalThrows() throws Exception {
+        final DomainRouterVO backup = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+        final Network tier = mockTierWithRouters(backup, primary);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(backup, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(primary, tier))
+                .thenThrow(new ResourceUnavailableException("", Network.class, 5L));
+
+        assertThrows(ResourceUnavailableException.class, () -> vpcVirtualRouterElement.destroy(tier, null));
+
+        verify(routerMgr).startKeepAlivedOnRouter(backup, tier);
+    }
+
+    @Test
+    public void testDestroyKeepsKeepalivedRunningWithoutAPrimaryRouter() throws Exception {
+        final DomainRouterVO first = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO second = mockRouter(11L, RedundantState.UNKNOWN);
+        final Network tier = mockTierWithRouters(first, second);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.removeVpcRouterFromGuestNetwork(Mockito.any(), Mockito.eq(tier))).thenReturn(true);
+
+        assertTrue(vpcVirtualRouterElement.destroy(tier, null));
+
+        verify(routerMgr, never()).stopKeepAlivedOnRouter(Mockito.any(), Mockito.any());
+        verify(routerMgr).removeVpcRouterFromGuestNetwork(first, tier);
+        verify(routerMgr).removeVpcRouterFromGuestNetwork(second, tier);
+    }
+
+    @Test
+    public void testDestroyTreatsEveryRouterBesideThePrimaryOneAsBackup() throws Exception {
+        // The health check reports FAULT while keepalived is stopped, e.g. by the previous change of the tiers
+        final DomainRouterVO other = mockRouter(10L, RedundantState.FAULT);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+        final Network tier = mockTierWithRouters(other, primary);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(other, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(Mockito.any(), Mockito.eq(tier))).thenReturn(true);
+
+        assertTrue(vpcVirtualRouterElement.destroy(tier, null));
+
+        final InOrder order = Mockito.inOrder(routerMgr);
+        order.verify(routerMgr).stopKeepAlivedOnRouter(other, tier);
+        order.verify(routerMgr).removeVpcRouterFromGuestNetwork(primary, tier);
+        order.verify(routerMgr).removeVpcRouterFromGuestNetwork(other, tier);
+    }
+
+    private List<Long> configureNewTier(final DomainRouterVO... routers) throws Exception {
+        final Network tier = mockTierWithRouters(routers);
+        when(_networkMdl.isVmPartOfNetwork(Mockito.anyLong(), Mockito.eq(5L))).thenReturn(false);
+        final List<Long> configured = new ArrayList<>();
+        final VpcVirtualRouterElement element = Mockito.spy(vpcVirtualRouterElement);
+        Mockito.doAnswer(call -> configured.add(((DomainRouterVO)call.getArgument(1)).getId()))
+                .when(element).configureGuestNetworkForRouter(Mockito.eq(tier), Mockito.any());
+        element.configureGuestNetwork(tier, Arrays.asList(routers));
+        return configured;
+    }
+
+    @Test
+    public void testNewTierIsConfiguredOnThePrimaryRouterFirst() throws Exception {
+        final DomainRouterVO other = mockRouter(10L, RedundantState.FAULT);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+
+        assertEquals(Arrays.asList(11L, 10L), configureNewTier(other, primary));
+
+        verify(vpcVirtualRouterElement._vpcRouterMgr).stopKeepAlivedOnRouter(Mockito.eq(other), Mockito.any());
+        verify(vpcVirtualRouterElement._vpcRouterMgr, never()).stopKeepAlivedOnRouter(Mockito.eq(primary), Mockito.any());
+    }
+
+    @Test
+    public void testNewTierWithoutAPrimaryRouterStopsKeepalivedOnBackupRoutersOnly() throws Exception {
+        final DomainRouterVO backup = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO unknown = mockRouter(11L, RedundantState.UNKNOWN);
+
+        assertEquals(Arrays.asList(11L, 10L), configureNewTier(backup, unknown));
+
+        verify(vpcVirtualRouterElement._vpcRouterMgr).stopKeepAlivedOnRouter(Mockito.eq(backup), Mockito.any());
+        verify(vpcVirtualRouterElement._vpcRouterMgr, never()).stopKeepAlivedOnRouter(Mockito.eq(unknown), Mockito.any());
+    }
+
+    @Test
+    public void testDestroyChangesNothingWhenTheBackupRouterCannotBeReached() throws Exception {
+        // A router that keeps the tier while the other one loses it would elect itself over that tier: two primary routers
+        final DomainRouterVO primary = mockRouter(10L, RedundantState.PRIMARY);
+        final DomainRouterVO dead = mockRouter(11L, RedundantState.UNKNOWN);
+        final Network tier = mockTierWithRouters(primary, dead);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(dead, tier)).thenReturn(false);
+
+        assertFalse(vpcVirtualRouterElement.destroy(tier, null));
+
+        verify(routerMgr, never()).removeVpcRouterFromGuestNetwork(Mockito.any(), Mockito.any());
+        verify(routerMgr).startKeepAlivedOnRouter(dead, tier);
+    }
+
+    @Test
+    public void testDestroyKeepsKeepalivedStoppedWhenOnlyTheBackupRouterFails() throws Exception {
+        // Started again, it would advertise over the tier the primary router no longer has and become primary as well
+        final DomainRouterVO backup = mockRouter(10L, RedundantState.BACKUP);
+        final DomainRouterVO primary = mockRouter(11L, RedundantState.PRIMARY);
+        final Network tier = mockTierWithRouters(backup, primary);
+        final VpcVirtualNetworkApplianceManager routerMgr = vpcVirtualRouterElement._vpcRouterMgr;
+        when(routerMgr.stopKeepAlivedOnRouter(backup, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(primary, tier)).thenReturn(true);
+        when(routerMgr.removeVpcRouterFromGuestNetwork(backup, tier)).thenReturn(false);
+
+        assertFalse(vpcVirtualRouterElement.destroy(tier, null));
+
+        verify(routerMgr, never()).startKeepAlivedOnRouter(Mockito.any(), Mockito.any());
     }
 }
