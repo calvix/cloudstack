@@ -203,12 +203,15 @@ public class NetworkACLManagerImpl extends ManagerBase implements NetworkACLMana
         }
 
         if (network.getNetworkACLId() != null) {
-            //Revoke ACL Items of the existing ACL if the new ACL is empty
-            //Existing rules won't be removed otherwise
             final List<NetworkACLItemVO> aclItems = _networkACLItemDao.listByACL(acl.getId());
-            if (aclItems == null || aclItems.isEmpty()) {
-                logger.debug("New network ACL is empty. Revoke existing rules before applying ACL");
-            } else {
+            final boolean newAclIsEmpty = aclItems == null || aclItems.isEmpty();
+            // The VPC virtual router replaces all rules of the tier with the list it is sent, an empty one included,
+            // so the rules of the existing ACL must not be revoked first: that leaves the tier with only its default
+            // rules until the new list arrives.
+            final boolean aclIsAppliedByVpcVirtualRouter = _ntwkModel.isProviderSupportServiceInNetwork(network.getId(), Service.NetworkACL, Network.Provider.VPCVirtualRouter);
+            final boolean revokeExistingRules = !aclIsAppliedByVpcVirtualRouter && !newAclIsEmpty;
+            if (revokeExistingRules) {
+                logger.debug("Revoking the rules of the existing network ACL of network {} before applying ACL {}", network, acl);
                 if (!revokeACLItemsForNetwork(network.getId())) {
                     throw new CloudRuntimeException(String.format("Failed to replace network ACL. Error while removing existing ACL items for network: %s", network));
                 }
