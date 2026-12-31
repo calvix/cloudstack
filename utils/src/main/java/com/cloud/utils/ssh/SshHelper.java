@@ -23,6 +23,11 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +47,13 @@ public class SshHelper {
     private static final int DEFAULT_CONNECT_TIMEOUT = 180000;
     private static final int DEFAULT_KEX_TIMEOUT = 60000;
     private static final int DEFAULT_WAIT_RESULT_TIMEOUT = 120000;
+    /**
+     * Limits for sending data to a file. Without them, a peer that was powered off meanwhile blocks the caller until
+     * TCP gives up, which takes about 15 minutes. The read timeout is how long to wait for the next packet of the
+     * peer. It does not help when the socket buffer is full, therefore the whole transfer is limited as well.
+     */
+    private static final int SCP_READ_TIMEOUT = 60000;
+    private static final int SCP_TRANSFER_TIMEOUT = 120000;
     private static final String MASKED_VALUE = "*****";
 
     private static final Pattern[] SENSITIVE_COMMAND_PATTERNS = new Pattern[] {
@@ -202,12 +214,12 @@ public class SshHelper {
     public static void scpTo(String host, int port, String user, File pemKeyFile, String password, String remoteTargetDirectory, byte[] data, String remoteFileName,
             String fileMode, int connectTimeoutInMs, int kexTimeoutInMs) throws Exception {
 
-        com.trilead.ssh2.Connection conn = null;
-        com.trilead.ssh2.SCPClient scpClient = null;
+        final com.trilead.ssh2.Connection conn = new com.trilead.ssh2.Connection(host, port);
+        final com.trilead.ssh2.SCPClient scpClient;
+        boolean connected = false;
 
         try {
-            conn = new com.trilead.ssh2.Connection(host, port);
-            conn.connect(null, connectTimeoutInMs, kexTimeoutInMs);
+            conn.connect(null, connectTimeoutInMs, SCP_READ_TIMEOUT, kexTimeoutInMs);
 
             if (pemKeyFile == null) {
                 if (!conn.authenticateWithPassword(user, password)) {
@@ -224,13 +236,47 @@ public class SshHelper {
             }
 
             scpClient = conn.createSCPClient();
+            connected = true;
+        } finally {
+            if (!connected)
+                conn.close();
+        }
+
+        transferAndClose(host, conn, () -> {
             if (fileMode != null)
                 scpClient.put(data, remoteFileName, remoteTargetDirectory, fileMode);
             else
                 scpClient.put(data, remoteFileName, remoteTargetDirectory);
-        } finally {
-            if (conn != null)
+            return null;
+        }, SCP_TRANSFER_TIMEOUT);
+    }
+
+    /**
+     * Runs the transfer in its own thread, because nothing can interrupt a write to a peer that is gone: closing the
+     * connection waits for the same lock. The thread closes the connection, at the latest when TCP gives up.
+     */
+    protected static void transferAndClose(String host, com.trilead.ssh2.Connection conn, Callable<Void> transfer, int timeoutInMs) throws Exception {
+        final FutureTask<Void> task = new FutureTask<>(() -> {
+            try {
+                return transfer.call();
+            } finally {
                 conn.close();
+            }
+        });
+        final Thread thread = new Thread(task, "scp-to-" + host);
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            task.get(timeoutInMs, TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof Exception) {
+                throw (Exception)e.getCause();
+            }
+            throw e;
+        } catch (TimeoutException e) {
+            String msg = String.format("Timed out sending a file to host %s after %d ms", host, timeoutInMs);
+            LOGGER.error(msg);
+            throw new SshException(msg);
         }
     }
 
