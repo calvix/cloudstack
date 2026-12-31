@@ -1,3 +1,11 @@
+cloudstack (4.23.0.0-mdc3.6.0) unstable; urgency=low
+
+  * MDC release cs-4.23.0.0+mdc-3.6.0 on Apache CloudStack 4.23.0.0. Adds to 3.5.0:
+    - server, systemvm: keep the primary VPC router when the first tier is removed
+    - utils, scripts: give up on a virtual router that stopped answering
+
+ -- calvix <7136358+calvix@users.noreply.github.com>  Thu, 31 Dec 2026 11:34:30 +0100
+
 cloudstack (4.23.0.0-mdc3.5.0) unstable; urgency=low
 
   * MDC release cs-4.23.0.0+mdc-3.5.0 on Apache CloudStack 4.23.0.0. Adds to 3.4.0:
