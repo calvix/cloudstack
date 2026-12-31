@@ -22,16 +22,20 @@ package com.cloud.utils.ssh;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.junit.MockitoJUnitRunner;
 
 import com.trilead.ssh2.ChannelCondition;
 import com.trilead.ssh2.Connection;
+import com.trilead.ssh2.SCPClient;
 import com.trilead.ssh2.Session;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -199,5 +203,55 @@ public class SshHelperTest {
         Method method = SshHelper.class.getDeclaredMethod("sanitizeForLogging", String.class);
         method.setAccessible(true);
         return (String) method.invoke(null, value);
+    }
+
+    @Test
+    public void scpToOfDataGivesUpOnAPeerThatStopsAnswering() throws Exception {
+        SCPClient scpClient = Mockito.mock(SCPClient.class);
+        try (MockedConstruction<Connection> connections = Mockito.mockConstruction(Connection.class, (conn, context) -> {
+            Mockito.when(conn.authenticateWithPassword("root", "")).thenReturn(true);
+            Mockito.when(conn.createSCPClient()).thenReturn(scpClient);
+        })) {
+            byte[] data = {1};
+            SshHelper.scpTo("169.254.1.1", 3922, "root", null, "", "/tmp/", data, "file", null);
+
+            Connection conn = connections.constructed().get(0);
+            Mockito.verify(conn).connect(null, 180000, 60000, 60000);
+            Mockito.verify(scpClient).put(data, "file", "/tmp/");
+            Mockito.verify(conn).close();
+        }
+    }
+
+    @Test(timeout = 10000)
+    public void transferThatNeverReturnsDoesNotBlockTheCaller() throws Exception {
+        // Closing the connection would block as well: it needs a lock the stuck transfer holds
+        Connection conn = Mockito.mock(Connection.class);
+        CountDownLatch peerGone = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        Mockito.doAnswer(call -> {
+            closed.countDown();
+            return null;
+        }).when(conn).close();
+
+        Assert.assertThrows(SshException.class, () -> SshHelper.transferAndClose("169.254.1.1", conn, () -> {
+            peerGone.await();
+            return null;
+        }, 100));
+
+        Mockito.verify(conn, Mockito.never()).close();
+        peerGone.countDown();
+        Assert.assertTrue(closed.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void failedTransferReportsItsOwnErrorAndCloses() {
+        Connection conn = Mockito.mock(Connection.class);
+        IOException error = new IOException("scp failed");
+
+        Assert.assertSame(error, Assert.assertThrows(IOException.class, () -> SshHelper.transferAndClose("169.254.1.1", conn, () -> {
+            throw error;
+        }, 5000)));
+
+        Mockito.verify(conn).close();
     }
 }

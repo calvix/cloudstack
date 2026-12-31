@@ -40,6 +40,7 @@ domRIp="$2"
 
 check_gw "$domRIp"
 
-ssh -p 3922 -q -o StrictHostKeyChecking=no -i $cert root@$domRIp "/opt/cloud/bin/$script ${@:3}"
+# Give up when the router stops answering, e.g. because it was powered off
+ssh -p 3922 -q -o StrictHostKeyChecking=no -o ConnectTimeout=60 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $cert root@$domRIp "/opt/cloud/bin/$script ${@:3}"
 
 exit $?
